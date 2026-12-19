@@ -4,7 +4,7 @@ import * as audio from './audio';
 import { clamp, Game, LIFE, TOP, type GameEvent } from './game';
 import { detectLang, getLang, nextLang, setLang, t, type Key } from './i18n';
 import { canPersist, load, persist, save } from './store';
-import { layoutButtons, TIP_SECONDS, Ui, type Banner, type Bubble, type ButtonDef, type Pop, type State, type Tip } from './ui';
+import { layoutButtons, PAUSE_Y, TIP_SECONDS, Ui, type Banner, type Bubble, type ButtonDef, type Insets, type Pop, type State, type Tip } from './ui';
 import { View, type Particle } from './view';
 
 // trauma added, hit-stop seconds, particles: one table keeps every impact proportional
@@ -44,7 +44,15 @@ function tip(id: keyof typeof TIPS) {
 }
 
 const vw = () => app.screen.width, vh = () => app.screen.height;
-function resize() { view.resize(vw(), vh(), game); ui.resize(vw(), vh()); }
+let insets: Insets = { top: 0, right: 0, bottom: 0, left: 0 };
+/** The game draws edge to edge; HUD and buttons are pushed inside the notch and system bars. */
+function readInsets(): Insets {
+  const probe = document.getElementById('safe');
+  if (!probe) throw new Error('index.html lost its #safe probe element');
+  const cs = getComputedStyle(probe);
+  return { top: parseFloat(cs.paddingTop), right: parseFloat(cs.paddingRight), bottom: parseFloat(cs.paddingBottom), left: parseFloat(cs.paddingLeft) };
+}
+function resize() { insets = readInsets(); view.resize(vw(), vh(), game); ui.resize(vw(), vh(), insets); }
 app.renderer.on('resize', resize);
 resize();
 
@@ -105,25 +113,30 @@ function onEvent(e: GameEvent) {
   }
 }
 
+const canRetry = () => performance.now() - overAt > 500; // a frantic dodge tap must not skip the result screen
+function start() { newGame(); state = 'play'; tip('oranges'); }
+
 function buttonDefs(): ButtonDef[] {
   const snd: ButtonDef = { label: t(save.sound ? 'soundOn' : 'soundOff'), act() { save.sound = !save.sound; persist(); audio.setSound(save.sound); } };
   const fx: ButtonDef = { label: t(save.fx ? 'fxFull' : 'fxSoft'), act() { save.fx = !save.fx; persist(); } };
   const lang: ButtonDef = { label: t('language', { name: t('langName') }), act() { save.lang = nextLang(); setLang(save.lang); persist(); } };
   if (state === 'pause') {
     // resuming starts with a slow-motion beat (stopT) so the thumb can get back in place
-    return [{ label: t('resume'), act() { state = 'play'; stopT = 0.6; } }, snd, fx, lang, { label: t('toMenu'), act() { newGame(); state = 'menu'; } }];
+    return [{ label: t('resume'), primary: true, act() { state = 'play'; stopT = 0.6; } }, snd, fx, lang, { label: t('toMenu'), act() { newGame(); state = 'menu'; } }];
   }
-  return state === 'menu' || state === 'over' ? [snd, fx, lang] : [];
+  if (state === 'menu') return [{ label: t('tapStart'), primary: true, act: start }, snd, fx, lang];
+  if (state === 'over') return [...(canRetry() ? [{ label: t('tapRetry'), primary: true, act: start }] : []), snd, fx, lang];
+  return [];
 }
-const buttons = () => layoutButtons(state, vw(), vh(), buttonDefs());
+const buttons = () => layoutButtons(state, vw(), vh(), insets, buttonDefs());
 
 function tap(x: number, y: number) {
   audio.unlock(save.sound);
   for (const b of buttons()) if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) { b.act(); audio.sfx.click(); return; }
   if (state === 'play') {
-    if (Math.hypot(x - vw() / 2, y - 76) < 26) state = 'pause';
+    if (Math.hypot(x - vw() / 2, y - PAUSE_Y - insets.top) < 26) state = 'pause';
     else game.tap();
-  } else if (state === 'menu' || (state === 'over' && performance.now() - overAt > 500)) { newGame(); state = 'play'; tip('oranges'); }
+  } else if (state === 'menu' || (state === 'over' && canRetry())) start(); // the whole screen is the play button
 }
 app.canvas.addEventListener('pointerdown', e => { e.preventDefault(); tap(e.clientX, e.clientY); });
 addEventListener('keydown', e => {
@@ -175,7 +188,7 @@ app.ticker.add(ticker => {
   const sh = trauma * trauma * (save.fx ? 1 : 0.25), time = now / 1000;
   view.draw(game, now, { x: 14 * sh * (Math.sin(time * 47) + 0.5 * Math.sin(time * 31)), y: 10 * sh * (Math.sin(time * 53) + 0.5 * Math.sin(time * 29)) }, parts);
   ui.draw({
-    state, game, now, best: save.best, newBest, canRetry: now - overAt > 500, canPersist,
+    state, game, zoom: view.Z, now, best: save.best, newBest, canPersist,
     pops, bubbles, banner, tip: tips[0] ?? null, hudPop, scorePop, flash: clamp(flash, 0, 1), buttons: buttons(),
   });
 });
