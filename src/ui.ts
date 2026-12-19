@@ -1,7 +1,7 @@
 // HUD, banners, comic bubbles and menus, drawn in screen pixels on top of the world.
 import { Container, Graphics, Sprite, Text } from 'pixi.js';
 import { INK, type Art, type ArtSet } from './art';
-import { CLIMB, clamp, height, hpK, lapOf, lapPos, type Game } from './game';
+import { CLIMB, clamp, height, hpK, lapPos, type Game } from './game';
 import { t } from './i18n';
 
 export type State = 'menu' | 'play' | 'pause' | 'crash' | 'over';
@@ -17,7 +17,7 @@ export interface Tip { text: string; icon: Art; age: number }
 export interface Insets { top: number; right: number; bottom: number; left: number }
 export const TIP_SECONDS = 3.6, PAUSE_Y = 76;
 export interface UiModel {
-  state: State; game: Game; zoom: number; now: number; best: number; newBest: boolean; canPersist: boolean;
+  state: State; game: Game; zoom: number; now: number; newBest: boolean; menuLines: string[]; overLines: string[];
   pops: Pop[]; bubbles: Bubble[]; banner: Banner | null; tip: Tip | null; hudPop: number; scorePop: number; flash: number; buttons: Button[];
 }
 
@@ -31,7 +31,7 @@ export function layoutButtons(state: State, vw: number, vh: number, ins: Insets,
   let below = 0;
   if (main) {
     const w = Math.min(vw * 0.78, 340), h = land ? 52 : 62;
-    const cy = vh * (state === 'pause' ? (land ? 0.36 : 0.34) : state === 'over' ? (land ? 0.72 : 0.62) : (land ? 0.6 : 0.52));
+    const cy = vh * (state === 'pause' ? (land ? 0.36 : 0.34) : state === 'over' ? (land ? 0.79 : 0.66) : (land ? 0.6 : 0.52));
     out.push({ ...main, x: (vw - w) / 2, y: cy - h / 2, w, h });
     below = cy + h / 2 + 16;
   }
@@ -146,18 +146,24 @@ export class Ui {
       hud.roundRect(8 + L, 19 + T, 88, 36, 18).roundRect(vw - 104 - R, 19 + T, 96, 36, 18).fill({ color: INK, alpha: 0.6 }).stroke({ width: 2.5, color: INK });
       this.sprite(this.hudT, 'orange', this.art.orange, 27 + L, 37 + T, 0.95 * (1 + 0.35 * ease(m.hudPop)));
       this.txt(this.hudT, 'oranges', String(g.oranges), 46 + L, 38 + T, 22 * (1 + 0.25 * ease(m.hudPop)), WHITE, 0);
-      if (g.oranges >= g.lifeCost) this.sprite(this.hudT, 'heart', this.art.heart, 27 + L, 74 + T, 1 + 0.08 * Math.sin(time * 6));
+      // the heart fills up as oranges approach the price of a spare life
+      const ready = g.oranges >= g.lifeCost;
+      this.sprite(this.hudT, 'heart', this.art.heart, 24 + L, 72 + T, ready ? 0.9 + 0.08 * Math.sin(time * 6) : 0.75, ready ? 1 : 0.5);
+      hud.roundRect(40 + L, 68 + T, 54, 9, 4).fill(INK).roundRect(42 + L, 70 + T, 50 * Math.min(1, g.oranges / g.lifeCost), 5, 2).fill(ready ? 0xff4d4d : 0xffa3a3);
       this.txt(this.hudT, 'score', String(g.score), vw - 18 - R, 38 + T, 22 * (1 + 0.25 * ease(m.scorePop)), WHITE, 1);
-      if (g.mult > 1) this.txt(this.hudT, 'mult', '×' + g.mult, vw - 18 - R, 70 + T, 22, YELLOW, 1, 1, -0.1);
-      this.txt(this.hudT, 'alt', (lapPos(g.dist) < CLIMB ? '▲ ' : '▼ ') + t('metres', { n: g.altitude }), vw / 2, 30 + T, 15);
+      if (g.mult > 1) this.txt(this.hudT, 'mult', '×' + g.mult, vw - 78 - R, 72 + T, 20, YELLOW, 1, 1, -0.1);
+      // five pips: how many oranges in a row are left until the next multiplier step
+      const pips = g.mult >= 5 ? 5 : g.streak % 5;
+      for (let i = 0; i < 5; i++) hud.circle(vw - 66 - R + i * 12, 72 + T, 4).fill(i < pips ? YELLOW : INK).stroke({ width: 1.5, color: INK });
+      this.txt(this.hudT, 'alt', (lapPos(g.dist) < CLIMB ? '▲ ' : '▼ ') + t('metres', { n: g.altitude }), vw / 2, 30 + T, 17);
       hud.roundRect(vw / 2 - 46, 42 + T, 92, 7, 3).fill(INK).roundRect(vw / 2 - 44, 44 + T, 88 * height(g.dist) / CLIMB, 3, 1).fill(YELLOW);
     }
 
     const tip = m.state === 'play' ? m.tip : null;
     this.drawTip(tip, land);
     if (m.state === 'play') {
-      hud.circle(vw / 2, PAUSE_Y + T, 16).fill({ color: INK, alpha: 0.6 }).rect(vw / 2 - 6, PAUSE_Y + T - 7, 4, 14).rect(vw / 2 + 2, PAUSE_Y + T - 7, 4, 14).fill(WHITE);
-      if (!tip && hpK(g.dist + 800) > 0 && hpK(g.dist + 250) < 0.5 && Math.floor(m.now / 250) % 2) this.txt(this.hudT, 'warn', t('hairpin'), vw / 2, PAUSE_Y + T + 38, Math.min(vw * 0.05, 22), YELLOW);
+      hud.circle(vw / 2, PAUSE_Y + T, 20).fill({ color: INK, alpha: 0.6 }).rect(vw / 2 - 7, PAUSE_Y + T - 8, 5, 16).rect(vw / 2 + 2, PAUSE_Y + T - 8, 5, 16).fill(WHITE);
+      if (!tip && hpK(g.dist + 800) > 0 && hpK(g.dist + 250) < 0.5 && Math.floor(m.now / 250) % 2) this.txt(this.hudT, 'warn', t('hairpin'), vw / 2, PAUSE_Y + T + 42, Math.min(vw * 0.05, 22), YELLOW);
       if (g.needHint(450)) {
         // above the car, not at the bottom edge where the thumb rests; the arrow says it without words
         this.txt(this.hudT, 'hint', t('hint'), vw / 2, vh * (land ? 0.3 : 0.42), 24 + Math.sin(time * 10) * 2, YELLOW);
@@ -169,7 +175,7 @@ export class Ui {
       const b = m.banner, alpha = clamp(b.t * 2, 0, 1), k = 1 + 0.4 * ease(clamp((b.t - 2.3) / 0.3, 0, 1));
       const by = land ? vh * 0.4 : T + vh * 0.2; // lower in landscape, clear of the pause button and warnings
       this.txt(this.hudT, 'banner', b.s, vw / 2, by, Math.min(vw * 0.075, 32) * k, b.warn ? 0xff6b4a : YELLOW, 0.5, alpha, -0.05);
-      if (b.sub) this.txt(this.hudT, 'bannerSub', b.sub, vw / 2, by + 36, Math.min(vw * 0.042, 17), WHITE, 0.5, alpha);
+      if (b.sub) this.txt(this.hudT, 'bannerSub', b.sub, vw / 2, by + 36, Math.min(vw * 0.046, 18), WHITE, 0.5, alpha);
     }
 
     if (m.state === 'menu' || m.state === 'over' || m.state === 'pause') {
@@ -180,13 +186,11 @@ export class Ui {
       if (m.state === 'menu') {
         // no rules here: they are taught one at a time while driving
         this.txt(this.menuT, 'title', t('title'), vw / 2, at(0.24, 0.2), big * 1.15, 0xffb347, 0.5, 1, -0.04);
-        if (m.best) this.txt(this.menuT, 'best', t('best', { n: m.best }), vw / 2, at(0.38, 0.4), small * 1.2, YELLOW);
-        else if (!m.canPersist) this.txt(this.menuT, 'noSave', t('noSave'), vw / 2, at(0.38, 0.4), small * 0.85, 0xff9a8a);
+        m.menuLines.forEach((s, i) => this.txt(this.menuT, 'menuLine' + i, s, vw / 2, at(0.36, 0.36) + i * small * 1.7, small * (i ? 0.95 : 1.15), i ? WHITE : YELLOW));
       } else if (m.state === 'over') {
-        this.txt(this.menuT, 'crash', t('crash'), vw / 2, at(0.15, 0.12), big, 0xff6b4a, 0.5, 1, -0.04);
-        if (m.newBest) this.txt(this.menuT, 'newBest', t('newBest'), vw / 2, at(0.23, 0.22), small * 1.2 + Math.sin(time * 6) * 1.5, YELLOW);
-        this.txt(this.menuT, 'final', t('score', { n: g.score }), vw / 2, at(0.3, 0.31), small * 1.4);
-        lines('stat', [t('best', { n: m.best }), t('lapAlt', { lap: lapOf(g.dist) + 1, alt: g.altitude }), t('stats', { n: g.oranges, m: g.nearMisses })], at(0.37, 0.4));
+        this.txt(this.menuT, 'crash', t('crash'), vw / 2, at(0.14, 0.11), big, 0xff6b4a, 0.5, 1, -0.04);
+        this.txt(this.menuT, 'final', t('score', { n: g.score }), vw / 2, at(0.23, 0.23), small * 1.5, m.newBest ? YELLOW : WHITE);
+        lines('stat', m.overLines, at(0.31, 0.34));
       } else this.txt(this.menuT, 'paused', t('pause'), vw / 2, at(0.2, 0.16), big, WHITE, 0.5, 1, -0.04);
       m.buttons.forEach((b, i) => {
         if (b.primary) {

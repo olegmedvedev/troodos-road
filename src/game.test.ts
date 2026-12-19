@@ -51,6 +51,28 @@ describe('difficulty', () => {
     expect(at('walker')).toBeGreaterThan(at('car'));
     expect(at('truck')).toBeGreaterThan(at('walker'));
     expect(at('hairpin')).toBeGreaterThan(at('truck'));
+    expect(at('convoy')).toBeGreaterThan(at('hairpin'));
+    expect(at('herd')).toBeGreaterThan(at('convoy'));
+  });
+
+  it('lets a returning player skip most of the introduction', () => {
+    const firstCar = (veteran: boolean) => {
+      let at = -1;
+      const g = new Game(e => { if (e.type === 'unlock' && e.feature === 'car' && at < 0) at = g.dist; }, rng(3), veteran);
+      g.invuln = 1e9;
+      while (at < 0 && g.dist < BIOME * 2) { g.invuln = 1e9; g.update(1 / 60); }
+      return at;
+    };
+    expect(firstCar(true)).toBeGreaterThan(0);
+    expect(firstCar(true)).toBeLessThan(firstCar(false) * 0.6);
+  });
+
+  it('a missed orange costs one multiplier step, not the streak', () => {
+    const g = new Game(() => {}, rng(5));
+    g.streak = 12; // x3
+    g.objs = [{ d: g.dist - 61, lane: 1, t: 'orange', v: 0 }];
+    g.invuln = 1e9; g.update(1 / 60);
+    expect(g.mult).toBe(2);
   });
 
   it('only standing mouflons on the coast', () => {

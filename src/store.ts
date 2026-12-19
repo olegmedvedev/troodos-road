@@ -1,7 +1,7 @@
 import { isLang, type Lang } from './i18n';
 
 const KEY = 'troodos';
-export const save: { best: number; sound: boolean; fx: boolean; lang: Lang | null; tips: Record<string, number> } = { best: 0, sound: true, fx: true, lang: null, tips: {} };
+export const save: { best: number; sound: boolean; fx: boolean; lang: Lang | null; tips: Record<string, number>; far: number; runs: number } = { best: 0, sound: true, fx: true, lang: null, tips: {}, far: 0, runs: 0 };
 /** False when the browser refuses storage; the menu then tells the player scores won't be kept. */
 export let canPersist = true;
 
@@ -25,6 +25,8 @@ export function load() {
   if (typeof data !== 'object' || data === null) return;
   const d = data as Record<string, unknown>;
   if (typeof d.best === 'number') save.best = d.best;
+  if (typeof d.far === 'number') save.far = d.far;
+  if (typeof d.runs === 'number') save.runs = d.runs;
   if (typeof d.sound === 'boolean') save.sound = d.sound;
   if (typeof d.fx === 'boolean') save.fx = d.fx;
   if (isLang(d.lang)) save.lang = d.lang;

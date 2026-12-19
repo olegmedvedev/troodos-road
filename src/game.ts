@@ -2,10 +2,12 @@
 
 export const BIOME = 6000, CLIMB = BIOME * 4, LAP = CLIMB * 2, TOP = 1952, LIFE = 15;
 export const REACH = { car: 50, truck: 66, ram: 34, walker: 34, orange: 40 } as const;
+/** Seconds between leaving a lane and its obstacle passing for the dodge to count as a close call. */
+const NEAR_WINDOW = 0.18;
 const HAIRPIN0 = BIOME * 3 + 1500, HAIRPIN_STEP = 4500;
 
 export type Kind = keyof typeof REACH;
-export type Feature = 'car' | 'walker' | 'truck' | 'hairpin';
+export type Feature = 'car' | 'walker' | 'truck' | 'hairpin' | 'convoy' | 'herd';
 interface Base { d: number; lane: number; v: number; dead?: boolean; passed?: boolean }
 /** dir: crossing direction, target: lane it stops in, wr: lanes per second. */
 export type Walker = Base & { t: 'walker'; dir: number; target: number; wr: number };
@@ -14,14 +16,20 @@ export type GameEvent =
   | { type: 'orange'; points: number; streak: number; multUp: number }
   | { type: 'near'; points: number }
   | { type: 'save'; cost: number }
-  | { type: 'crash' | 'streakLost' | 'switch' | 'summit' }
+  | { type: 'crash'; by: Kind }
+  | { type: 'streakLost' | 'switch' | 'summit' }
   | { type: 'biome'; biome: number }
   | { type: 'lap'; lap: number }
   | { type: 'unlock'; feature: Feature };
 
 // Obstacles are introduced one biome at a time, so difficulty is not only speed.
-const UNLOCK_AT: Record<Exclude<Feature, 'hairpin'>, number> = { car: BIOME, walker: BIOME * 1.5, truck: BIOME * 2 };
+const UNLOCK_AT = { car: BIOME, walker: BIOME * 1.5, truck: BIOME * 2 };
 const BAIT_AT = BIOME * 0.5;
+// Later variations keep something new arriving through the night descent, after every basic obstacle is known.
+const LATE_AT = { convoy: CLIMB + 3000, herd: CLIMB + 9000 };
+/** A returning player skips most of the gentle introduction: the basics unlock this much sooner. */
+const VETERAN = 0.4;
+type Row = Exclude<Kind, 'orange'> | 'convoy' | 'herd';
 
 export const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
 export const lapPos = (d: number) => ((d % LAP) + LAP) % LAP;
@@ -48,7 +56,10 @@ export class Game {
   private lastBiome = 0; private wasUp = true; private firstRow = true;
   private introduced = new Set<Feature>();
 
-  constructor(private emit: (e: GameEvent) => void = () => {}, private rnd: () => number = Math.random) {
+  private early: number;
+
+  constructor(private emit: (e: GameEvent) => void = () => {}, private rnd: () => number = Math.random, veteran = false) {
+    this.early = veteran ? VETERAN : 1;
     for (let i = 0; i < 4; i++) this.orange(320 + i * 80, -1);
   }
 
@@ -91,17 +102,22 @@ export class Game {
   private orange(d: number, l: number) { this.objs.push({ d, lane: l, t: 'orange', v: 0 }); }
   private rndLane() { return this.rnd() < 0.5 ? -1 : 1; }
 
-  private pickType(): Kind {
+  private pickType(): Row {
     if (this.firstRow) return 'ram';
     // the first row after a feature unlocks always shows it, so the banner has something to point at
-    for (const f of ['car', 'walker', 'truck'] as const) {
-      if (this.nextD >= UNLOCK_AT[f] && !this.introduced.has(f) && !(f === 'car' && this.noCar)) {
-        this.introduced.add(f); this.emit({ type: 'unlock', feature: f });
-        return f;
-      }
-    }
-    const r = this.rnd(), has = (f: 'car' | 'walker' | 'truck') => this.introduced.has(f);
-    return r < 0.2 && has('car') && !this.noCar ? 'car' : r < 0.32 && has('truck') ? 'truck' : r < 0.5 && has('walker') ? 'walker' : 'ram';
+    const due = (f: Row & Feature, at: number) => this.nextD >= at && !this.introduced.has(f) && !((f === 'car' || f === 'convoy') && this.noCar);
+    for (const f of ['car', 'walker', 'truck'] as const) if (due(f, UNLOCK_AT[f] * this.early)) return this.introduce(f);
+    for (const f of ['convoy', 'herd'] as const) if (due(f, LATE_AT[f])) return this.introduce(f);
+    const r = this.rnd(), has = (f: Feature) => this.introduced.has(f);
+    // oncoming traffic is the most common obstacle: the right lane is never a free ride
+    if (r < 0.28 && has('car') && !this.noCar) return has('convoy') && this.rnd() < 0.35 ? 'convoy' : 'car';
+    if (r < 0.4 && has('truck')) return 'truck';
+    if (r < 0.58 && has('walker')) return has('herd') && this.rnd() < 0.35 ? 'herd' : 'walker';
+    return 'ram';
+  }
+  private introduce<F extends Row & Feature>(f: F): F {
+    this.introduced.add(f); this.emit({ type: 'unlock', feature: f });
+    return f;
   }
 
   private spawn() {
@@ -111,11 +127,12 @@ export class Game {
       const type = this.pickType();
       if (this.noCar) this.noCar--;
       let midOrange = this.rnd() < 0.6;
-      if (type === 'car') {
+      if (type === 'car' || type === 'convoy') {
         // an oncoming car closes in faster than the road scrolls; push it back so it
         // can't reach the player at the same moment as the previous row
         this.nextD += ahead * 80 / (this.speed + 80);
         this.objs.push({ d: this.nextD, lane: 1, t: 'car', v: 80 });
+        if (type === 'convoy') { this.nextD += 150; this.objs.push({ d: this.nextD, lane: 1, t: 'car', v: 80 }); }
       } else if (type === 'truck') {
         // slow truck in our lane. It keeps moving until we catch it, so the stretch it
         // will cover stays free of obstacles, and no oncoming car may arrive while we overtake
@@ -123,14 +140,17 @@ export class Game {
         const run = 120 * (ahead + 200) / (this.speed - 120); // +200: room to get fully past it
         for (let s = 100; s < run; s += 110) this.orange(this.nextD + s, 1);
         this.nextD += run; this.noCar = 2; midOrange = false;
-      } else if (type === 'walker') {
+      } else if (type === 'walker' || type === 'herd') {
         // crosses from the roadside and always ends up in a lane or off the road, never on the
         // centre line, and stands still for the last stretch so its final spot can be read
         const dir = this.rndLane(), start = -2.2 * dir, target = [-dir, -dir, dir, dir, 2.4 * dir][Math.floor(this.rnd() * 5)];
-        this.objs.push({ d: this.nextD, lane: start, t: 'walker', v: 0, dir, target, wr: Math.abs(target - start) * this.speed / 300 });
+        const walker = (): Obj => ({ d: this.nextD, lane: start, t: 'walker', v: 0, dir, target, wr: Math.abs(target - start) * this.speed / 300 });
+        this.objs.push(walker());
+        // a herd is two mouflons heading for the same spot, so it never blocks both lanes
+        if (type === 'herd') { this.nextD += 85; this.objs.push(walker()); }
       } else {
         const l = this.firstRow ? -1 : this.rndLane();
-        if (!this.firstRow && this.nextD >= BAIT_AT && this.rnd() < 0.35) {
+        if (!this.firstRow && this.nextD >= BAIT_AT * this.early && this.rnd() < 0.35) {
           // bait: a row of oranges leading straight into the mouflon
           for (let i = 0; i < 3; i++) this.orange(this.nextD + i * 60, l);
           this.nextD += 120 + this.speed * 0.35; midOrange = false;
@@ -151,7 +171,7 @@ export class Game {
       return;
     }
     this.alive = false;
-    this.emit({ type: 'crash' });
+    this.emit({ type: 'crash', by: o.t });
   }
 
   update(dt: number) {
@@ -188,16 +208,17 @@ export class Game {
           this.emit({ type: 'orange', points, streak: this.streak, multUp: this.streak % 5 === 0 && this.streak <= 20 ? this.mult : 0 });
         } else if (o.d < this.dist - 60) {
           o.dead = true;
+          // a miss costs one multiplier step, not the whole streak
           if (this.mult > 1) this.emit({ type: 'streakLost' });
-          this.streak = 0;
+          this.streak = Math.max(0, (this.mult - 2) * 5);
         }
       } else if (this.invuln <= 0 && dy < REACH[o.t] && dl < 0.75) {
         this.hit(o);
         if (!this.alive) break;
       } else if (!o.passed && o.d < this.dist - REACH[o.t]) {
         o.passed = true;
-        // near miss: squeezed past it, or dodged out of its lane at the last moment
-        if (this.invuln <= 0 && (dl < 1.35 || (this.clock - this.lastSwitch < 0.28 && Math.abs(-this.lane - o.lane) < 0.8))) {
+        // near miss: left this obstacle's lane at the last moment. Merely passing close by does not count.
+        if (this.invuln <= 0 && this.clock - this.lastSwitch < NEAR_WINDOW && Math.abs(-this.lane - o.lane) < 0.8) {
           this.nearMisses++;
           const points = 20 * this.mult; this.points += points;
           this.emit({ type: 'near', points });
