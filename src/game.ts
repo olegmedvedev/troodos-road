@@ -1,0 +1,210 @@
+// Pure simulation: no DOM, no rendering. Everything visual or audible reacts to emitted events.
+
+export const BIOME = 6000, CLIMB = BIOME * 4, LAP = CLIMB * 2, TOP = 1952, LIFE = 15;
+export const REACH = { car: 50, truck: 66, ram: 34, walker: 34, orange: 40 } as const;
+const HAIRPIN0 = BIOME * 3 + 1500, HAIRPIN_STEP = 4500;
+
+export type Kind = keyof typeof REACH;
+export type Feature = 'car' | 'walker' | 'truck' | 'hairpin';
+interface Base { d: number; lane: number; v: number; dead?: boolean; passed?: boolean }
+/** dir: crossing direction, target: lane it stops in, wr: lanes per second. */
+export type Walker = Base & { t: 'walker'; dir: number; target: number; wr: number };
+export type Obj = (Base & { t: Exclude<Kind, 'walker'> }) | Walker;
+export type GameEvent =
+  | { type: 'orange'; points: number; streak: number; multUp: number }
+  | { type: 'near'; points: number }
+  | { type: 'save'; cost: number }
+  | { type: 'crash' | 'streakLost' | 'switch' | 'summit' }
+  | { type: 'biome'; biome: number }
+  | { type: 'lap'; lap: number }
+  | { type: 'unlock'; feature: Feature };
+
+// Obstacles are introduced one biome at a time, so difficulty is not only speed.
+const UNLOCK_AT: Record<Exclude<Feature, 'hairpin'>, number> = { car: BIOME, walker: BIOME * 1.5, truck: BIOME * 2 };
+const BAIT_AT = BIOME * 0.5;
+
+export const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
+export const lapPos = (d: number) => ((d % LAP) + LAP) % LAP;
+export const height = (d: number) => { const p = lapPos(d); return p < CLIMB ? p : LAP - p; };
+export const lapOf = (d: number) => Math.floor(Math.max(0, d) / LAP);
+export const biomeAt = (d: number) => clamp(Math.floor(height(d) / BIOME), 0, 3);
+export const nightAt = (d: number) => { const p = lapPos(d); return clamp((p - CLIMB) / 2000, 0, 1) * clamp((LAP - p) / 2000, 0, 1); };
+const hpC = (d: number) => HAIRPIN0 + Math.max(0, Math.round((d - HAIRPIN0) / HAIRPIN_STEP)) * HAIRPIN_STEP;
+/** 0..1: how deep inside a hairpin the road is at distance d. */
+export function hpK(d: number) {
+  const t = clamp(1 - Math.abs(d - hpC(d)) / 500, 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+export class Game {
+  // view, in world units
+  W = 375; H = 812; road = 187; amp = 66; carY = 633;
+
+  dist = 0; speed = 280; lane = -1; lanePos = -1; // left-hand traffic: our lane is the left one
+  objs: Obj[] = []; skids: { d: number; l: number }[] = [];
+  oranges = 0; points = 0; streak = 0; lifeCost = LIFE; invuln = 0; nearMisses = 0; taps = 0;
+  alive = true; crashAng = 0;
+  private nextD = 900; private noCar = 0; private clock = 0; private lastSwitch = -9;
+  private lastBiome = 0; private wasUp = true; private firstRow = true;
+  private introduced = new Set<Feature>();
+
+  constructor(private emit: (e: GameEvent) => void = () => {}, private rnd: () => number = Math.random) {
+    for (let i = 0; i < 4; i++) this.orange(320 + i * 80, -1);
+  }
+
+  setView(W: number, H: number, landscape: boolean) {
+    this.W = W; this.H = H;
+    this.road = Math.min(W * 0.5, 220);
+    this.amp = Math.min(130, Math.max(0, (W - this.road) / 2 - 24));
+    this.carY = H * (landscape ? 0.84 : 0.78);
+  }
+
+  cx(d: number) {
+    const k = hpK(d);
+    return this.W / 2 + this.amp * ((1 - k) * (0.7 * Math.sin(d / 310) + 0.3 * Math.sin(d / 130)) + k * Math.sin((d - hpC(d)) / 85));
+  }
+  laneX(d: number, l: number) { return this.cx(d) + l * this.road / 4; }
+  slopeAt(d: number) { return Math.atan((this.cx(d + 10) - this.cx(d)) / 10); }
+  get score() { return Math.floor(this.dist / 50) + this.points; }
+  get mult() { return Math.min(5, 1 + Math.floor(this.streak / 5)); }
+  get altitude() { return Math.round(height(this.dist) / CLIMB * TOP); }
+
+  /** Seconds between rows: generous on the coast, tightens toward the summit and with laps. */
+  private gapK() {
+    return Math.max(0.36, 1 - 0.5 * clamp(this.dist / CLIMB, 0, 1) - 0.1 * clamp((this.dist - CLIMB) / CLIMB, 0, 1) - lapOf(this.dist) * 0.03);
+  }
+  private targetSpeed() {
+    return 280 + Math.min(320, this.dist / 75) + clamp((this.dist - CLIMB) / 240, 0, 140) + lapOf(this.dist) * 30;
+  }
+
+  /** A newcomer who has not tapped yet and is about to hit something in their lane. */
+  needHint(range: number) {
+    return this.taps === 0 && this.objs.some(o => o.t !== 'orange' && o.d > this.dist && o.d - this.dist < range && Math.abs(o.lane - this.lane) < 0.9);
+  }
+
+  tap() {
+    if (!this.alive) return;
+    this.lane = -this.lane; this.lastSwitch = this.clock; this.taps++;
+    this.emit({ type: 'switch' });
+  }
+
+  private orange(d: number, l: number) { this.objs.push({ d, lane: l, t: 'orange', v: 0 }); }
+  private rndLane() { return this.rnd() < 0.5 ? -1 : 1; }
+
+  private pickType(): Kind {
+    if (this.firstRow) return 'ram';
+    // the first row after a feature unlocks always shows it, so the banner has something to point at
+    for (const f of ['car', 'walker', 'truck'] as const) {
+      if (this.nextD >= UNLOCK_AT[f] && !this.introduced.has(f) && !(f === 'car' && this.noCar)) {
+        this.introduced.add(f); this.emit({ type: 'unlock', feature: f });
+        return f;
+      }
+    }
+    const r = this.rnd(), has = (f: 'car' | 'walker' | 'truck') => this.introduced.has(f);
+    return r < 0.2 && has('car') && !this.noCar ? 'car' : r < 0.32 && has('truck') ? 'truck' : r < 0.5 && has('walker') ? 'walker' : 'ram';
+  }
+
+  private spawn() {
+    const ahead = this.H + 100;
+    while (this.nextD < this.dist + ahead) {
+      const gap = Math.max(260, this.speed * this.gapK());
+      const type = this.pickType();
+      if (this.noCar) this.noCar--;
+      let midOrange = this.rnd() < 0.6;
+      if (type === 'car') {
+        // an oncoming car closes in faster than the road scrolls; push it back so it
+        // can't reach the player at the same moment as the previous row
+        this.nextD += ahead * 80 / (this.speed + 80);
+        this.objs.push({ d: this.nextD, lane: 1, t: 'car', v: 80 });
+      } else if (type === 'truck') {
+        // slow truck in our lane. It keeps moving until we catch it, so the stretch it
+        // will cover stays free of obstacles, and no oncoming car may arrive while we overtake
+        this.objs.push({ d: this.nextD, lane: -1, t: 'truck', v: -120 });
+        const run = 120 * (ahead + 200) / (this.speed - 120); // +200: room to get fully past it
+        for (let s = 100; s < run; s += 110) this.orange(this.nextD + s, 1);
+        this.nextD += run; this.noCar = 2; midOrange = false;
+      } else if (type === 'walker') {
+        // crosses from the roadside and always ends up in a lane or off the road, never on the
+        // centre line, and stands still for the last stretch so its final spot can be read
+        const dir = this.rndLane(), start = -2.2 * dir, target = [-dir, -dir, dir, dir, 2.4 * dir][Math.floor(this.rnd() * 5)];
+        this.objs.push({ d: this.nextD, lane: start, t: 'walker', v: 0, dir, target, wr: Math.abs(target - start) * this.speed / 300 });
+      } else {
+        const l = this.firstRow ? -1 : this.rndLane();
+        if (!this.firstRow && this.nextD >= BAIT_AT && this.rnd() < 0.35) {
+          // bait: a row of oranges leading straight into the mouflon
+          for (let i = 0; i < 3; i++) this.orange(this.nextD + i * 60, l);
+          this.nextD += 120 + this.speed * 0.35; midOrange = false;
+        }
+        this.objs.push({ d: this.nextD, lane: l, t: 'ram', v: 0 });
+        this.firstRow = false;
+      }
+      if (midOrange) this.orange(this.nextD + gap / 2, this.rndLane());
+      this.nextD += gap;
+    }
+  }
+
+  private hit(o: Obj) {
+    if (this.oranges >= this.lifeCost) {
+      this.oranges -= this.lifeCost; this.streak = 0; this.invuln = 1.5; o.dead = true;
+      this.emit({ type: 'save', cost: this.lifeCost });
+      this.lifeCost += 5; // each rescue costs more, so oranges can't buy immortality
+      return;
+    }
+    this.alive = false;
+    this.emit({ type: 'crash' });
+  }
+
+  update(dt: number) {
+    if (!this.alive) { // crash slide
+      this.speed *= Math.exp(-4 * dt); this.dist += this.speed * dt; this.crashAng += 10 * dt;
+      return;
+    }
+    this.clock += dt; this.invuln = Math.max(0, this.invuln - dt);
+    this.speed = this.targetSpeed();
+    this.dist += this.speed * dt;
+    this.lanePos += (this.lane - this.lanePos) * Math.min(1, dt * 14);
+    if (Math.abs(this.lane - this.lanePos) > 0.08) this.skids.push({ d: this.dist, l: this.lanePos });
+
+    const up = lapPos(this.dist) < CLIMB, b = biomeAt(this.dist);
+    if (up !== this.wasUp) {
+      this.wasUp = up; this.lastBiome = b;
+      if (up) { this.points += 1000; this.emit({ type: 'lap', lap: lapOf(this.dist) + 1 }); }
+      else { this.points += 500; this.emit({ type: 'summit' }); }
+    } else if (b !== this.lastBiome) { this.lastBiome = b; this.emit({ type: 'biome', biome: b }); }
+    if (!this.introduced.has('hairpin') && hpK(this.dist + 900) > 0) { this.introduced.add('hairpin'); this.emit({ type: 'unlock', feature: 'hairpin' }); }
+
+    this.spawn();
+    for (const o of this.objs) {
+      if (o.t === 'walker' && o.d - this.dist < 520 && o.lane !== o.target) {
+        o.lane += o.dir * o.wr * dt;
+        if ((o.target - o.lane) * o.dir <= 0) o.lane = o.target;
+      }
+      o.d -= o.v * dt;
+      const dy = Math.abs(o.d - this.dist), dl = Math.abs(this.lanePos - o.lane);
+      if (o.t === 'orange') {
+        if (dy < REACH.orange && dl < 1) {
+          o.dead = true; this.oranges++; this.streak++;
+          const points = 10 * this.mult; this.points += points;
+          this.emit({ type: 'orange', points, streak: this.streak, multUp: this.streak % 5 === 0 && this.streak <= 20 ? this.mult : 0 });
+        } else if (o.d < this.dist - 60) {
+          o.dead = true;
+          if (this.mult > 1) this.emit({ type: 'streakLost' });
+          this.streak = 0;
+        }
+      } else if (this.invuln <= 0 && dy < REACH[o.t] && dl < 0.75) {
+        this.hit(o);
+        if (!this.alive) break;
+      } else if (!o.passed && o.d < this.dist - REACH[o.t]) {
+        o.passed = true;
+        // near miss: squeezed past it, or dodged out of its lane at the last moment
+        if (this.invuln <= 0 && (dl < 1.35 || (this.clock - this.lastSwitch < 0.28 && Math.abs(-this.lane - o.lane) < 0.8))) {
+          this.nearMisses++;
+          const points = 20 * this.mult; this.points += points;
+          this.emit({ type: 'near', points });
+        }
+      }
+    }
+    this.objs = this.objs.filter(o => !o.dead && o.d > this.dist - 250);
+    if (this.skids.length && this.skids[0].d < this.dist - 300) this.skids = this.skids.filter(k => k.d > this.dist - 300);
+  }
+}
