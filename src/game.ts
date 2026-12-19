@@ -4,6 +4,8 @@ export const BIOME = 6000, CLIMB = BIOME * 4, LAP = CLIMB * 2, TOP = 1952, LIFE 
 export const REACH = { car: 50, truck: 66, ram: 34, walker: 34, orange: 40 } as const;
 /** Seconds between leaving a lane and its obstacle passing for the dodge to count as a close call. */
 const NEAR_WINDOW = 0.18;
+/** Share of speed shed at night and inside foggy hairpins. */
+const BLIND_SLOWDOWN = 0.15;
 const HAIRPIN0 = BIOME * 3 + 1500, HAIRPIN_STEP = 4500;
 
 export type Kind = keyof typeof REACH;
@@ -15,7 +17,7 @@ export type Obj = (Base & { t: Exclude<Kind, 'walker'> }) | Walker;
 export type GameEvent =
   | { type: 'orange'; points: number; streak: number; multUp: number }
   | { type: 'near'; points: number }
-  | { type: 'save'; cost: number }
+  | { type: 'save'; cost: number; next: number }
   | { type: 'crash'; by: Kind }
   | { type: 'streakLost' | 'switch' | 'summit' }
   | { type: 'biome'; biome: number }
@@ -76,16 +78,18 @@ export class Game {
   }
   laneX(d: number, l: number) { return this.cx(d) + l * this.road / 4; }
   slopeAt(d: number) { return Math.atan((this.cx(d + 10) - this.cx(d)) / 10); }
-  get score() { return Math.floor(this.dist / 50) + this.points; }
+  get score() { return Math.floor(this.dist / 25) + this.points; } // staying alive is worth about a third of a good run
   get mult() { return Math.min(5, 1 + Math.floor(this.streak / 5)); }
   get altitude() { return Math.round(height(this.dist) / CLIMB * TOP); }
 
-  /** Seconds between rows: generous on the coast, tightens toward the summit and with laps. */
+  /** Seconds between rows: generous on the coast, tightens toward the summit, then a little more every lap. */
   private gapK() {
-    return Math.max(0.36, 1 - 0.5 * clamp(this.dist / CLIMB, 0, 1) - 0.1 * clamp((this.dist - CLIMB) / CLIMB, 0, 1) - lapOf(this.dist) * 0.03);
+    return Math.max(0.34, 1 - 0.46 * clamp(this.dist / CLIMB, 0, 1) - 0.08 * clamp((this.dist - CLIMB) / CLIMB, 0, 1) - lapOf(this.dist) * 0.02);
   }
   private targetSpeed() {
-    return 280 + Math.min(320, this.dist / 75) + clamp((this.dist - CLIMB) / 240, 0, 140) + lapOf(this.dist) * 30;
+    const base = 280 + Math.min(280, this.dist / 85) + clamp((this.dist - CLIMB) / 300, 0, 120) + lapOf(this.dist) * 25;
+    // the car eases off where the driver cannot see far: it gives back the reaction time that darkness and fog take away
+    return base * (1 - BLIND_SLOWDOWN * Math.max(nightAt(this.dist), hpK(this.dist + 250)));
   }
 
   /** A newcomer who has not tapped yet and is about to hit something in their lane. */
@@ -132,13 +136,15 @@ export class Game {
         // can't reach the player at the same moment as the previous row
         this.nextD += ahead * 80 / (this.speed + 80);
         this.objs.push({ d: this.nextD, lane: 1, t: 'car', v: 80 });
-        if (type === 'convoy') { this.nextD += 150; this.objs.push({ d: this.nextD, lane: 1, t: 'car', v: 80 }); }
+        // the two cars are far enough apart to dart into the oncoming lane between them and get back
+        if (type === 'convoy') { this.nextD += 300; this.objs.push({ d: this.nextD, lane: 1, t: 'car', v: 80 }); }
       } else if (type === 'truck') {
         // slow truck in our lane. It keeps moving until we catch it, so the stretch it
         // will cover stays free of obstacles, and no oncoming car may arrive while we overtake
         this.objs.push({ d: this.nextD, lane: -1, t: 'truck', v: -120 });
-        const run = 120 * (ahead + 200) / (this.speed - 120); // +200: room to get fully past it
-        for (let s = 100; s < run; s += 110) this.orange(this.nextD + s, 1);
+        // +200: room to get fully past it; the slowdown factor covers the car easing off for night or fog on the way
+        const run = 120 * (ahead + 200) / (this.speed * (1 - BLIND_SLOWDOWN) - 120);
+        for (let s = 100; s < run; s += 220) this.orange(this.nextD + s, 1);
         this.nextD += run; this.noCar = 2; midOrange = false;
       } else if (type === 'walker' || type === 'herd') {
         // crosses from the roadside and always ends up in a lane or off the road, never on the
@@ -166,8 +172,10 @@ export class Game {
   private hit(o: Obj) {
     if (this.oranges >= this.lifeCost) {
       this.oranges -= this.lifeCost; this.streak = 0; this.invuln = 1.5; o.dead = true;
-      this.emit({ type: 'save', cost: this.lifeCost });
-      this.lifeCost += 5; // each rescue costs more, so oranges can't buy immortality
+      // each rescue costs 40% more than the last: oranges come in faster than a flat step could keep up with
+      const cost = this.lifeCost;
+      this.lifeCost = Math.ceil(cost * 1.4);
+      this.emit({ type: 'save', cost, next: this.lifeCost });
       return;
     }
     this.alive = false;

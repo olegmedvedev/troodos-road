@@ -4,7 +4,7 @@ import * as audio from './audio';
 import { BIOME, biomeAt, clamp, Game, lapOf, LIFE, TOP, type GameEvent, type Kind } from './game';
 import { detectLang, getLang, nextLang, setLang, t, type Key } from './i18n';
 import { canPersist, load, persist, save } from './store';
-import { layoutButtons, PAUSE_Y, TIP_SECONDS, Ui, type Banner, type Bubble, type ButtonDef, type Insets, type Pop, type State, type Tip } from './ui';
+import { layoutButtons, pausePos, TIP_SECONDS, Ui, type Banner, type Bubble, type ButtonDef, type Insets, type Pop, type State, type Tip } from './ui';
 import { View, type Particle } from './view';
 
 // trauma added, hit-stop seconds, particles: one table keeps every impact proportional
@@ -92,8 +92,10 @@ function onEvent(e: GameEvent) {
     case 'orange':
       hudPop = 1; feedback('small', 0xf5921e); audio.sfx.orange(e.streak);
       pop(e.multUp ? `×${e.multUp}!` : `+${e.points}`, 0xffd36b);
+      // each rule is explained when the player has just met it, not before and not after it mattered
+      if (game.oranges === 1) tip('oranges');
+      if (game.oranges === 6) tip('life');
       if (e.multUp === 2) tip('mult');
-      if (game.oranges === game.lifeCost) tip('life');
       break;
     case 'streakLost': pop(t('streakLost'), 0xff9a8a); audio.sfx.streakLost(); tip('streak'); break;
     case 'near':
@@ -102,7 +104,7 @@ function onEvent(e: GameEvent) {
       break;
     case 'save':
       hudPop = 1; feedback('medium', 0xf5921e); audio.sfx.save(); buzz(60);
-      pop(t('saved', { n: game.lifeCost + 5 }), 0xffd36b); bubble(t('phew')); // the event fires just before the price goes up
+      pop(t('saved', { n: e.next }), 0xffd36b); bubble(t('phew'));
       break;
     case 'crash':
       state = 'crash'; crashT = 0; killer = e.by;
@@ -129,14 +131,18 @@ function overLines() {
   lines.push(newBest ? t('newBest') : t('toBest', { n: save.best - game.score }));
   return lines;
 }
-const canRetry = () => performance.now() - overAt > 500; // a frantic dodge tap must not skip the result screen
-function start() { newGame(); state = 'play'; tip('oranges'); }
+const canRetry = () => performance.now() - overAt > 800; // a frantic dodge tap must not skip the result screen
+function start() { newGame(); state = 'play'; }
 
 function buttonDefs(): ButtonDef[] {
   const snd: ButtonDef = { label: t(save.sound ? 'soundOn' : 'soundOff'), act() { save.sound = !save.sound; persist(); audio.setSound(save.sound); } };
   const fx: ButtonDef = { label: t(save.fx ? 'fxFull' : 'fxSoft'), act() { save.fx = !save.fx; persist(); } };
   const lang: ButtonDef = { label: t('language', { name: t('langName') }), act() { save.lang = nextLang(); setLang(save.lang); persist(); } };
   const replay: ButtonDef = { label: t(performance.now() - tipsResetAt < 2500 ? 'tipsOn' : 'tipsReplay'), act() { save.tips = {}; tipsThisRun = new Set(); persist(); tipsResetAt = performance.now(); } };
+  // offered only once some tip has used up its runs and will not come back on its own;
+  // it stays for a moment after the tap so the "tips are back on" label can be read
+  const tipsSpent = Object.values(save.tips).some(n => n >= TIP_RUNS) || performance.now() - tipsResetAt < 2500;
+  const extra = tipsSpent ? [replay] : [];
   // leaving a run takes two taps: the first one only arms the button for a few seconds
   const risky = (what: 'restart' | 'menu', label: string, go: () => void): ButtonDef => {
     const hot = armed?.what === what && performance.now() - armed.at < 3000;
@@ -144,11 +150,11 @@ function buttonDefs(): ButtonDef[] {
   };
   if (state === 'pause') {
     // resuming starts with a slow-motion beat (stopT) so the thumb can get back in place
-    return [{ label: t('resume'), primary: true, act() { state = 'play'; stopT = 0.6; armed = null; } }, snd, fx, lang, replay,
+    return [{ label: t('resume'), primary: true, act() { state = 'play'; stopT = 0.6; armed = null; } }, snd, fx, lang, ...extra,
       risky('restart', t('restart'), start), risky('menu', t('toMenu'), () => { newGame(); state = 'menu'; })];
   }
-  if (state === 'menu') return [{ label: t('tapStart'), primary: true, act: start }, snd, fx, lang, replay];
-  if (state === 'over') return [...(canRetry() ? [{ label: t('tapRetry'), primary: true, act: start }] : []), snd, fx, lang];
+  if (state === 'menu') return [{ label: t('tapStart'), primary: true, act: start }, snd, fx, lang, ...extra];
+  if (state === 'over') return [...(canRetry() ? [{ label: t('tapRetry'), primary: true, act: start }] : []), snd, fx, lang, { label: t('toMenu'), act() { newGame(); state = 'menu'; } }];
   return [];
 }
 const buttons = () => layoutButtons(state, vw(), vh(), insets, buttonDefs());
@@ -157,7 +163,8 @@ function tap(x: number, y: number) {
   audio.unlock(save.sound);
   for (const b of buttons()) if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) { b.act(); audio.sfx.click(); return; }
   if (state === 'play') {
-    if (Math.hypot(x - vw() / 2, y - PAUSE_Y - insets.top) < 32) state = 'pause';
+    const p = pausePos(vw(), vh(), insets);
+    if (Math.hypot(x - p.x, y - p.y) < 28) state = 'pause';
     else game.tap();
   } else if (state === 'menu' || (state === 'over' && canRetry())) start(); // the whole screen is the play button
 }
@@ -178,7 +185,8 @@ app.ticker.add(ticker => {
   trauma = Math.max(0, trauma - real * 1.6); flash = Math.max(0, flash - real * 3);
   hudPop = Math.max(0, hudPop - real * 5); scorePop = Math.max(0, scorePop - real * 5);
   stopT = Math.max(0, stopT - real);
-  if (banner && (banner.t -= real) <= 0) banner = null;
+  // a banner waits out a tip instead of expiring unseen behind it
+  if (banner && !(state === 'play' && tips.length) && (banner.t -= real) <= 0) banner = null;
   // a newcomer who has not tapped yet gets slow motion in front of the first obstacle
   // while a tip is up the game runs at about a fifth of its speed, easing in and out, so there is time to read
   const tipAge = state === 'play' && tips.length ? tips[0].age : -1;
